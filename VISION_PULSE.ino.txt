@@ -1,0 +1,592 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <Adafruit_VL53L0X.h>
+#include <ArduinoJson.h>
+#include <driver/i2s.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include "esp_camera.h"
+#include "base64.h"
+#include "config.h"
+
+#define GROQ_CHAT_ENDPOINT    "https://groq.com"
+#define GROQ_STT_ENDPOINT     "https://groq.com"
+#define GROQ_TTS_ENDPOINT     "https://groq.com"
+
+#define VISION_MODEL_ID       "meta-llama/llama-4-scout-17b-16e-instruct"
+#define CHAT_MODEL_ID         "llama-3.3-70b-versatile"
+#define STT_MODEL_ID          "whisper-large-v3-turbo"
+#define TTS_MODEL_ID          "canopylabs/orpheus-v1-english"
+#define TTS_VOICE_ID          "troy"
+
+#define PIN_I2C_SDA           1
+#define PIN_I2C_SCL           2
+#define PIN_MIC_ADC           14
+#define PIN_BUTTON            21
+#define PIN_I2S_DOUT          38
+#define PIN_I2S_BCLK          39
+#define PIN_I2S_LRC           40
+
+#define CAM_PIN_PWDN         -1
+#define CAM_PIN_RESET        -1
+#define CAM_PIN_XCLK          15
+#define CAM_PIN_SIOD          4
+#define CAM_PIN_SIOC          5
+#define CAM_PIN_Y9            16
+#define CAM_PIN_Y8            17
+#define CAM_PIN_Y7            18
+#define CAM_PIN_Y6            12
+#define CAM_PIN_Y5            10
+#define CAM_PIN_Y4            8
+#define CAM_PIN_Y3            9
+#define CAM_PIN_Y2            11
+#define CAM_PIN_VSYNC         6
+#define CAM_PIN_HREF          7
+#define CAM_PIN_PCLK          13
+
+#define BLE_DEVICE_NAME       "VISION_PULSE_BLE"
+#define SERVICE_UUID          "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHAR_TX_UUID          "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+#define CHAR_RX_UUID          "cba1d466-344c-4be3-ab3f-189f80dd7518"
+
+Preferences prefs;
+Adafruit_VL53L0X lox;
+WebServer httpServer(80);
+BLECharacteristic* pTxCharacteristic = nullptr;
+bool bleDeviceConnected = false;
+
+int16_t* micBuffer = nullptr;
+const size_t MIC_SAMPLES = 16000 * 3;
+uint8_t* latestPhotoBuf = nullptr;
+size_t latestPhotoLen = 0;
+
+bool laserReady = false;
+bool cameraReady = false;
+bool photoClickerEnabled = false;
+bool pendingPhotoSuggestion = false;
+int lastDistMm = 2000;
+unsigned long lastAutoUrgentMs = 0;
+unsigned long lastClickerCheckMs = 0;
+String lastEventLog = "Booted";
+String lastConversationContext = "";
+
+void setupSpeaker() {
+    i2s_config_t i2s_config = {
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+        .sample_rate = 24000,
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+        .dma_buf_count = 8,
+        .dma_buf_len = 256,
+        .use_apll = false
+    };
+    i2s_pin_config_t pin_config = {
+        .bck_io_num = PIN_I2S_BCLK,
+        .ws_io_num = PIN_I2S_LRC,
+        .data_out_num = PIN_I2S_DOUT,
+        .data_in_num = I2S_PIN_NO_CHANGE
+    };
+    i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL);
+    i2s_set_pin(I2S_NUM_0, &pin_config);
+}
+
+void playTone(int freqHz, int durationMs) {
+    int samples = (24000 * durationMs) / 1000;
+    int16_t sample;
+    size_t written;
+    for (int i = 0; i < samples; i++) {
+        sample = (int16_t)(4500 * sin(2.0 * PI * freqHz * i / 24000.0));
+        i2s_write(I2S_NUM_0, &sample, sizeof(sample), &written, portMAX_DELAY);
+    }
+}
+
+void speakText(const String& text) {
+    if (text.length() == 0) return;
+    lastEventLog = text;
+    Serial.println("[SPEAK] " + text);
+    if (WiFi.status() != WL_CONNECTED) {
+        playTone(450, 180);
+        return;
+    }
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(15000);
+
+    if (http.begin(client, GROQ_TTS_ENDPOINT)) {
+        http.addHeader("Content-Type", "application/json");
+        http.addHeader("Authorization", String("Bearer ") + GROQ_API_KEY);
+        DynamicJsonDocument doc(1024);
+        doc["model"] = TTS_MODEL_ID;
+        doc["voice"] = TTS_VOICE_ID;
+        doc["input"] = text;
+        doc["response_format"] = "wav";
+        String payload;
+        serializeJson(doc, payload);
+
+        if (http.POST(payload) == 200) {
+            WiFiClient* stream = http.getStreamPtr();
+            uint8_t header[44];
+            stream->readBytes(header, 44);
+            uint8_t buf[512];
+            size_t written;
+            while (http.connected() && stream->available()) {
+                int len = stream->readBytes(buf, sizeof(buf));
+                if (len > 0) i2s_write(I2S_NUM_0, buf, len, &written, portMAX_DELAY);
+            }
+        } else {
+            playTone(450, 180);
+        }
+        http.end();
+    }
+}
+
+void sendBleCommand(const String& cmdJson) {
+    if (bleDeviceConnected && pTxCharacteristic != nullptr) {
+        pTxCharacteristic->setValue(cmdJson.c_str());
+        pTxCharacteristic->notify();
+    }
+}
+
+class MyServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer) {
+        bleDeviceConnected = true;
+        if (WiFi.status() == WL_CONNECTED) {
+            sendBleCommand("{\"event\":\"IP_SYNC\",\"ip\":\"" + WiFi.localIP().toString() + "\"}");
+        }
+    }
+    void onDisconnect(BLEServer* pServer) {
+        bleDeviceConnected = false;
+        pServer->startAdvertising();
+    }
+};
+
+class MyRxCallbacks : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic* pCharacteristic) {
+        String rx = String(pCharacteristic->getValue().c_str());
+        rx.trim();
+        if (rx == "FIND_WEARABLE") {
+            playTone(1850, 140); delay(50); playTone(1850, 140);
+            speakText("Vision Pulse is right here!");
+        } else if (rx == "ENABLE_CLICKER") {
+            photoClickerEnabled = true;
+            speakText("AI photo clicker enabled.");
+        } else if (rx == "DISABLE_CLICKER") {
+            photoClickerEnabled = false;
+            speakText("AI photo clicker disabled.");
+        } else if (rx.startsWith("SPEAK:")) {
+            speakText(rx.substring(6));
+        }
+    }
+};
+
+void setupBLE() {
+    BLEDevice::init(BLE_DEVICE_NAME);
+    BLEServer* pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new MyServerCallbacks());
+    BLEService* pService = pServer->createService(SERVICE_UUID);
+    pTxCharacteristic = pService->createCharacteristic(CHAR_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+    pTxCharacteristic->addDescriptor(new BLE2902());
+    BLECharacteristic* pRxCharacteristic = pService->createCharacteristic(CHAR_RX_UUID, BLECharacteristic::PROPERTY_WRITE);
+    pRxCharacteristic->setCallbacks(new MyRxCallbacks());
+    pService->start();
+    BLEDevice::getAdvertising()->addServiceUUID(SERVICE_UUID);
+    BLEDevice::startAdvertising();
+}
+
+String capturePhotoAndSave() {
+    if (!cameraReady) return "";
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb) return "";
+    if (latestPhotoBuf != nullptr) {
+        free(latestPhotoBuf);
+        latestPhotoBuf = nullptr;
+    }
+    latestPhotoBuf = (uint8_t*)ps_malloc(fb->len);
+    if (latestPhotoBuf != nullptr) {
+        memcpy(latestPhotoBuf, fb->buf, fb->len);
+        latestPhotoLen = fb->len;
+    }
+    String b64 = "data:image/jpeg;base64," + base64::encode(fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+    return b64;
+}
+
+String askGroqVision(const String& base64Img, const String& prompt, bool urgent = false) {
+    if (base64Img.length() == 0 || WiFi.status() != WL_CONNECTED) return "";
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(15000);
+    String reply = "";
+
+    if (http.begin(client, GROQ_CHAT_ENDPOINT)) {
+        http.addHeader("Content-Type", "application/json");
+        http.addHeader("Authorization", String("Bearer ") + GROQ_API_KEY);
+        DynamicJsonDocument doc(65536);
+        doc["model"] = VISION_MODEL_ID;
+        doc["max_tokens"] = urgent ? 25 : 90;
+        JsonArray messages = doc.createNestedArray("messages");
+        JsonObject sysMsg = messages.createNestedObject();
+        sysMsg["role"] = "system";
+        sysMsg["content"] = urgent
+            ? "URGENT blind safety alert! State what is rushing closer, which side (left, center, right), and a 3-word action. Max 6 words."
+            : "You are VISION PULSE, an assistive guide for a blind user. Answer in 1 clear sentence. Mention left, center, or right when helpful. Never guarantee full safety.";
+        JsonObject usrMsg = messages.createNestedObject();
+        usrMsg["role"] = "user";
+        JsonArray content = usrMsg.createNestedArray("content");
+        JsonObject tObj = content.createNestedObject();
+        tObj["type"] = "text";
+        tObj["text"] = prompt;
+        JsonObject iObj = content.createNestedObject();
+        iObj["type"] = "image_url";
+        iObj["image_url"]["url"] = base64Img;
+        String body;
+        serializeJson(doc, body);
+
+        if (http.POST(body) == 200) {
+            DynamicJsonDocument res(4096);
+            deserializeJson(res, http.getString());
+            reply = res["choices"][0]["message"]["content"].as<String>();
+            reply.trim();
+            lastConversationContext = reply;
+        }
+        http.end();
+    }
+    return reply;
+}
+
+
+String askGroqChat(const String& question) {
+    if (WiFi.status() != WL_CONNECTED) return "";
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    String reply = "";
+
+    if (http.begin(client, GROQ_CHAT_ENDPOINT)) {
+        http.addHeader("Content-Type", "application/json");
+        http.addHeader("Authorization", String("Bearer ") + GROQ_API_KEY);
+        DynamicJsonDocument doc(4096);
+        doc["model"] = CHAT_MODEL_ID;
+        doc["max_tokens"] = 90;
+        JsonArray messages = doc.createNestedArray("messages");
+        JsonObject sysMsg = messages.createNestedObject();
+        sysMsg["role"] = "system";
+        sysMsg["content"] = "You are VISION PULSE, a concise spoken assistant for a blind user (1-2 sentences). Context: " + lastConversationContext;
+        JsonObject usrMsg = messages.createNestedObject();
+        usrMsg["role"] = "user";
+        usrMsg["content"] = question;
+        String body;
+        serializeJson(doc, body);
+
+        if (http.POST(body) == 200) {
+            DynamicJsonDocument res(4096);
+            deserializeJson(res, http.getString());
+            reply = res["choices"][0]["message"]["content"].as<String>();
+            reply.trim();
+            lastConversationContext = reply;
+        }
+        http.end();
+    }
+    return reply;
+}
+
+String recordAndTranscribeVoice() {
+    if (!micBuffer || WiFi.status() != WL_CONNECTED) return "";
+    long dcSum = 0;
+    for (int i = 0; i < 200; i++) {
+        dcSum += analogRead(PIN_MIC_ADC);
+        delayMicroseconds(100);
+    }
+    int dcOffset = dcSum / 200;
+    unsigned long intervalUs = 1000000 / 16000;
+
+    for (size_t i = 0; i < MIC_SAMPLES; i++) {
+        unsigned long t0 = micros();
+        int32_t scaled = (analogRead(PIN_MIC_ADC) - dcOffset) * 16;
+        micBuffer[i] = constrain(scaled, -32768, 32767);
+        while (micros() - t0 < intervalUs);
+    }
+    playTone(1150, 80);
+
+    uint32_t pcmBytes = MIC_SAMPLES * 2;
+    uint32_t wavSize = 44 + pcmBytes;
+    uint8_t* wav = (uint8_t*)ps_malloc(wavSize);
+    if (!wav) return "";
+
+    uint32_t fileSize = wavSize - 8, byteRate = 32000, fmtLen = 16, sr = 16000;
+    uint16_t fmtType = 1, channels = 1, blockAlign = 2, bits = 16;
+    memcpy(wav, "RIFF", 4); memcpy(wav + 4, &fileSize, 4); memcpy(wav + 8, "WAVEfmt ", 8);
+    memcpy(wav + 16, &fmtLen, 4); memcpy(wav + 20, &fmtType, 2); memcpy(wav + 22, &channels, 2);
+    memcpy(wav + 24, &sr, 4); memcpy(wav + 28, &byteRate, 4); memcpy(wav + 32, &blockAlign, 2);
+    memcpy(wav + 34, &bits, 2); memcpy(wav + 36, "data", 4); memcpy(wav + 40, &pcmBytes, 4);
+    memcpy(wav + 44, micBuffer, pcmBytes);
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    String transcript = "";
+
+    if (http.begin(client, GROQ_STT_ENDPOINT)) {
+        String boundary = "----VisionPulseBoundary";
+        http.addHeader("Authorization", String("Bearer ") + GROQ_API_KEY);
+        http.addHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
+        String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + String(STT_MODEL_ID) +
+                      "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+        String tail = "\r\n--" + boundary + "--\r\n";
+        size_t totalLen = head.length() + wavSize + tail.length();
+        uint8_t* body = (uint8_t*)ps_malloc(totalLen);
+        if (body) {
+            memcpy(body, head.c_str(), head.length());
+            memcpy(body + head.length(), wav, wavSize);
+            memcpy(body + head.length() + wavSize, tail.c_str(), tail.length());
+            if (http.POST(body, totalLen) == 200) {
+                DynamicJsonDocument doc(2048);
+                deserializeJson(doc, http.getString());
+                transcript = doc["text"].as<String>();
+                transcript.trim();
+            }
+            free(body);
+        }
+        http.end();
+    }
+    free(wav);
+    return transcript;
+}
+
+bool tryConnectWiFi(const String& ssid, const String& pass) {
+    if (ssid.length() == 0) return false;
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(true);
+    delay(200);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    unsigned long t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(250);
+    if (WiFi.status() == WL_CONNECTED) {
+        prefs.putString("ssid", ssid);
+        prefs.putString("pass", pass);
+        return true;
+    }
+    return false;
+}
+
+String connectBestWiFi() {
+    String savedSsid = prefs.getString("ssid", "");
+    String savedPass = prefs.getString("pass", "");
+    if (savedSsid.length() > 0 && tryConnectWiFi(savedSsid, savedPass)) return savedSsid;
+    for (int i = 0; i < 5; i++) {
+        String s = String(INBUILT_WIFI_LIST[i].ssid);
+        String p = String(INBUILT_WIFI_LIST[i].password);
+        if (s.length() > 0 && tryConnectWiFi(s, p)) return s;
+    }
+    return "";
+}
+
+void startOfflineCaptivePortal() {
+    playTone(450, 200);
+    WiFi.mode(WIFI_AP_STA);
+    int n = WiFi.scanNetworks();
+    String listTxt = "Available Wi-Fi networks:\n";
+    for (int i = 0; i < n; i++) {
+        listTxt += String(i + 1) + ". " + WiFi.SSID(i) + "\n";
+    }
+    listTxt += "\nTo connect, open: http://192.168.4";
+    WiFi.softAP("VISION_PULSE_SETUP");
+
+    httpServer.on("/", HTTP_GET, [listTxt]() {
+        httpServer.send(200, "text/plain", listTxt);
+    });
+    httpServer.on("/save", HTTP_GET, []() {
+        String s = httpServer.arg("s");
+        String p = httpServer.arg("p");
+        httpServer.send(200, "text/plain", "Connecting to " + s + "...");
+        if (tryConnectWiFi(s, p)) {
+            speakText("Connected to " + s);
+            ESP.restart();
+        }
+    });
+    httpServer.begin();
+    while (WiFi.status() != WL_CONNECTED) {
+        httpServer.handleClient();
+        delay(20);
+    }
+}
+
+void setupAppHttpEndpoints() {
+    httpServer.on("/api/status", HTTP_GET, []() {
+        String json = "{\"connected\":true,\"ip\":\"" + WiFi.localIP().toString() +
+                      "\",\"distance_mm\":" + String(lastDistMm) +
+                      ",\"clicker\":" + String(photoClickerEnabled ? "true" : "false") +
+                      ",\"last_event\":\"" + lastEventLog + "\"}";
+        httpServer.send(200, "application/json", json);
+    });
+    httpServer.on("/api/photo/latest", HTTP_GET, []() {
+        if (latestPhotoBuf != nullptr && latestPhotoLen > 0) {
+            httpServer.send_P(200, "image/jpeg", (const char*)latestPhotoBuf, latestPhotoLen);
+        } else {
+            httpServer.send(404, "text/plain", "No photo captured yet");
+        }
+    });
+    httpServer.begin();
+}
+
+void processVoiceCommand(const String& cmd) {
+    if (cmd.length() == 0) {
+        speakText("I did not hear anything. Please hold the button and speak clearly.");
+        return;
+    }
+    String low = cmd;
+    low.toLowerCase();
+
+    if (low.indexOf("find my phone") >= 0) {
+        sendBleCommand("{\"event\":\"FIND_PHONE\"}");
+        speakText("Ringing your phone now.");
+    } else if (low.indexOf("stop ringing") >= 0) {
+        sendBleCommand("{\"event\":\"STOP_RINGING\"}");
+        speakText("Stopped phone alarm.");
+    } else if (low.indexOf("save my location") >= 0 || low.indexOf("save this place") >= 0) {
+        sendBleCommand("{\"event\":\"SAVE_LOCATION\"}");
+        speakText("Saving your current location on your phone.");
+    } else if (low.indexOf("share my location") >= 0 || low.indexOf("send my location") >= 0) {
+        sendBleCommand("{\"event\":\"SHARE_LOCATION\"}");
+        speakText("Sharing your location with your trusted contact.");
+    } else if (low.indexOf("where was i") >= 0 || low.indexOf("last saved location") >= 0 || low.indexOf("how many place") >= 0) {
+        sendBleCommand("{\"event\":\"QUERY_LOCATION\",\"query\":\"" + cmd + "\"}");
+        speakText("Checking your location history on your phone.");
+    } else if (low.indexOf("take a photo") >= 0 || low.indexOf("capture") >= 0 || low.indexOf("save this moment") >= 0 || (pendingPhotoSuggestion && low.indexOf("yes") >= 0)) {
+        pendingPhotoSuggestion = false;
+        String img = capturePhotoAndSave();
+        String desc = askGroqVision(img, "Describe this captured memory in one short sentence.");
+        sendBleCommand("{\"event\":\"PHOTO_CAPTURED\",\"ip\":\"" + WiFi.localIP().toString() + "\",\"desc\":\"" + desc + "\"}");
+        speakText("Photograph captured and sent to your phone. " + desc);
+    } else if (low.indexOf("enable photo clicker") >= 0) {
+        photoClickerEnabled = true;
+        speakText("AI photo clicker enabled.");
+    } else if (low.indexOf("disable photo clicker") >= 0) {
+        photoClickerEnabled = false;
+        speakText("AI photo clicker disabled.");
+    } else if (low.indexOf("distance") >= 0) {
+        if (lastDistMm > 0 && lastDistMm < 2000) speakText("Nearest object is " + String(lastDistMm / 10) + " centimeters ahead.");
+        else speakText("Path looks clear within two meters.");
+    } else if (low.indexOf("inbuilt") >= 0 || low.indexOf("backup") >= 0) {
+        String net = connectBestWiFi();
+        if (net.length() > 0) speakText("Connected to inbuilt Wi-Fi " + net);
+        else speakText("No inbuilt Wi-Fi found.");
+    } else if (low.indexOf("forget") >= 0 && low.indexOf("wi-fi") >= 0) {
+        prefs.clear();
+        speakText("Wi-Fi forgotten. Opening setup.");
+        startOfflineCaptivePortal();
+    } else if (low.indexOf("front") >= 0 || low.indexOf("see") >= 0 || low.indexOf("describe") >= 0 || low.indexOf("read") >= 0 || low.indexOf("what") >= 0) {
+        String img = capturePhotoAndSave();
+        String ans = askGroqVision(img, cmd);
+        speakText(ans.length() > 0 ? ans : "Could not analyze scene.");
+    } else {
+        String ans = askGroqChat(cmd);
+        speakText(ans.length() > 0 ? ans : "Sorry, AI service unavailable.");
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    prefs.begin("visionpulse", false);
+    pinMode(PIN_BUTTON, INPUT_PULLUP);
+    analogReadResolution(12);
+    micBuffer = (int16_t*)ps_malloc(MIC_SAMPLES * sizeof(int16_t));
+
+    setupSpeaker();
+    setupBLE();
+
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+    laserReady = lox.begin();
+
+    camera_config_t cfg;
+    cfg.ledc_channel = LEDC_CHANNEL_0; cfg.ledc_timer = LEDC_TIMER_0;
+    cfg.pin_d0 = CAM_PIN_Y2; cfg.pin_d1 = CAM_PIN_Y3; cfg.pin_d2 = CAM_PIN_Y4; cfg.pin_d3 = CAM_PIN_Y5;
+    cfg.pin_d4 = CAM_PIN_Y6; cfg.pin_d5 = CAM_PIN_Y7; cfg.pin_d6 = CAM_PIN_Y8; cfg.pin_d7 = CAM_PIN_Y9;
+    cfg.pin_xclk = CAM_PIN_XCLK; cfg.pin_pclk = CAM_PIN_PCLK; cfg.pin_vsync = CAM_PIN_VSYNC;
+    cfg.pin_href = CAM_PIN_HREF; cfg.pin_sccb_sda = CAM_PIN_SIOD; cfg.pin_sccb_scl = CAM_PIN_SIOC;
+    cfg.pin_pwdn = CAM_PIN_PWDN; cfg.pin_reset = CAM_PIN_RESET;
+    cfg.xclk_freq_hz = 20000000; cfg.pixel_format = PIXFORMAT_JPEG;
+    cfg.frame_size = FRAMESIZE_QVGA; cfg.jpeg_quality = 12; cfg.fb_count = 1;
+    cameraReady = (esp_camera_init(&cfg) == ESP_OK);
+
+    String connectedNet = connectBestWiFi();
+    if (connectedNet.length() == 0) startOfflineCaptivePortal();
+
+    setupAppHttpEndpoints();
+    playTone(900, 80); delay(40); playTone(1350, 110);
+    speakText("Vision Pulse ready. Tap button to scan, or hold to speak.");
+}
+
+void loop() {
+    httpServer.handleClient();
+
+    if (laserReady) {
+        VL53L0X_RangingMeasurementData_t m;
+        lox.rangingTest(&m, false);
+        if (m.RangeStatus != 4) {
+            int dist = m.RangeMilliMeter;
+            int speed = lastDistMm - dist;
+            lastDistMm = dist;
+            if (dist < 1200 && speed > 250 && millis() - lastAutoUrgentMs > 6000) {
+                lastAutoUrgentMs = millis();
+                playTone(1850, 90); delay(40); playTone(1850, 90);
+                String img = capturePhotoAndSave();
+                String alert = askGroqVision(img, "Something is moving fast toward the user!", true);
+                if (alert.length() > 0) speakText(alert);
+            } else if (dist < 600) {
+                playTone(1000, 100);
+                delay(200);
+            }
+        }
+    }
+
+    if (photoClickerEnabled && WiFi.status() == WL_CONNECTED && millis() - lastClickerCheckMs > 45000) {
+        lastClickerCheckMs = millis();
+        String img = capturePhotoAndSave();
+        String check = askGroqVision(img, "Reply ONLY 'YES' if this is a clear, interesting scenic or memorable view worth photographing, otherwise reply 'NO'.");
+        if (check.indexOf("YES") >= 0) {
+            pendingPhotoSuggestion = true;
+            speakText("This looks like an interesting moment. Would you like me to capture it?");
+        }
+    }
+
+    if (digitalRead(PIN_BUTTON) == LOW) {
+        delay(35);
+        if (digitalRead(PIN_BUTTON) == LOW) {
+            unsigned long t0 = millis();
+            bool isHold = false;
+            while (digitalRead(PIN_BUTTON) == LOW) {
+                if (millis() - t0 > 450) { isHold = true; break; }
+                delay(10);
+            }
+            if (WiFi.status() != WL_CONNECTED) {
+                String net = connectBestWiFi();
+                if (net.length() > 0) speakText("Reconnected to " + net);
+                else startOfflineCaptivePortal();
+                return;
+            }
+            playTone(1500, 80);
+            if (isHold) {
+                String spoken = recordAndTranscribeVoice();
+                processVoiceCommand(spoken);
+            } else {
+                String img = capturePhotoAndSave();
+                String desc = askGroqVision(img, "Describe what is directly in front of me and any nearby obstacles.");
+                speakText(desc.length() > 0 ? desc : "Could not analyze scene.");
+            }
+            delay(400);
+        }
+    }
+    delay(50);
+}
